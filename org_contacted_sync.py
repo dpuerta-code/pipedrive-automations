@@ -242,6 +242,7 @@ def get_recently_archived_leads():
         if l.get(PROSPECTION_DATE_KEY)
         and l.get("organization_id")
         and (l.get("update_time") or "")[:10] >= cutoff
+        and l.get("is_archived") is not False  # excluir activos si el filtro archived_status falla
     ]
 
 
@@ -976,6 +977,8 @@ def main():
                             continue
                         # Verificar estado real desde la API fresca (evita re-archivar leads activos)
                         was_archived = fresh.get("data", {}).get("is_archived", False) if is_archived else False
+                        if is_archived and not was_archived:
+                            print(f"    ADVERTENCIA: '{lead_title}' estaba en archived_pending pero is_archived=False en API — omitiendo re-archive")
                         if was_archived:
                             api_patch(f"leads/{lead_id}", {"is_archived": False})
                         resp = api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: contact_date})
@@ -1024,6 +1027,8 @@ def main():
                     if fresh.get("data", {}).get(CONTACT_DATE_KEY):
                         continue
                     was_archived = fresh.get("data", {}).get("is_archived", False) if is_archived else False
+                    if is_archived and not was_archived:
+                        print(f"  ADVERTENCIA: '{lead_title}' estaba en archived_pending pero is_archived=False en API — omitiendo re-archive")
                     if was_archived:
                         api_patch(f"leads/{lead_id}", {"is_archived": False})
                     resp = api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: contact_date})
@@ -1075,6 +1080,8 @@ def main():
                     continue
                 is_archived_lead = lead_id in archived_pending_ids
                 was_archived_lead = fresh.get("data", {}).get("is_archived", False) if is_archived_lead else False
+                if is_archived_lead and not was_archived_lead:
+                    print(f"[{i}/{len(pending)}] ADVERTENCIA: '{title}' en archived_pending pero is_archived=False en API — omitiendo re-archive")
                 if was_archived_lead:
                     api_patch(f"leads/{lead_id}", {"is_archived": False})
                 resp = api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: contact_date})
