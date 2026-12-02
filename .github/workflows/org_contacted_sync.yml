@@ -14,6 +14,10 @@ on:
         description: "BACKFILL_MODE: busca en historial completo de cada org pendiente (no solo 3 dias)"
         required: false
         default: "false"
+      archived_lookback_days:
+        description: "Dias hacia atras para buscar leads/orgs archivados (default 30, usa 100 para backfill de septiembre)"
+        required: false
+        default: "30"
 
 jobs:
   run:
@@ -35,6 +39,7 @@ jobs:
           CLICKHOUSE_USER:     ${{ secrets.CLICKHOUSE_USER }}
           CLICKHOUSE_PASSWORD: ${{ secrets.CLICKHOUSE_PASSWORD }}
           TEST_MODE: "false"
+          ARCHIVED_LOOKBACK_DAYS: ${{ github.event.inputs.archived_lookback_days || '30' }}
           BACKFILL_MODE: >-
             ${{
               (github.event_name == 'workflow_dispatch' && inputs.backfill_mode == 'true') ||

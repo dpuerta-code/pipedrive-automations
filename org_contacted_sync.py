@@ -55,7 +55,7 @@ ORG_COUNT_ONE_OPTION = 1413   # "1"
 WINDOW_DAYS = 60        # +/- dias alrededor del Prospection Date que cuentan como "contacto valido"
 LOOKBACK_DAYS = 3       # cuantos dias hacia atras de actividad/prospeccion se revisan en cada corrida
 DEAL_LOOKBACK_DAYS = 2  # deals creados hace mas de N dias se ignoran en el Paso 3
-ARCHIVED_LOOKBACK_DAYS = 30  # leads archivados en los ultimos N dias tambien se procesan en Paso 2
+ARCHIVED_LOOKBACK_DAYS = int(os.environ.get("ARCHIVED_LOOKBACK_DAYS", "30"))  # leads archivados en los ultimos N dias tambien se procesan en Paso 2
 MAX_ACT_PAGES = 15      # tope de paginas al buscar actividades historicas de una org
 
 # BACKFILL_MODE: cuando es true, Paso 2 busca en todo el historial de la org
