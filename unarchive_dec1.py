@@ -73,9 +73,9 @@ def main():
 
     targets = [
         l for l in all_archived
-        if (l.get("archive_time") or "")[:10] == TARGET_DATE
+        if (l.get("update_time") or "")[:10] == TARGET_DATE
     ]
-    print(f"Leads con archive_time = {TARGET_DATE}: {len(targets)}")
+    print(f"Leads archivados con update_time = {TARGET_DATE}: {len(targets)}")
 
     log = []
     unarchived = 0
