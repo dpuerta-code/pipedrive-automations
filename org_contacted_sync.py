@@ -974,13 +974,15 @@ def main():
                         if fresh.get("data", {}).get(CONTACT_DATE_KEY):
                             print(f"    Lead '{lead_title}': ya tiene FCD, omitido")
                             continue
-                        if is_archived:
+                        # Verificar estado real desde la API fresca (evita re-archivar leads activos)
+                        was_archived = fresh.get("data", {}).get("is_archived", False) if is_archived else False
+                        if was_archived:
                             api_patch(f"leads/{lead_id}", {"is_archived": False})
                         resp = api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: contact_date})
-                        if is_archived:
+                        if was_archived:
                             api_patch(f"leads/{lead_id}", {"is_archived": True})
                         if resp.get("success"):
-                            archived_tag = " (archivado)" if is_archived else ""
+                            archived_tag = " (archivado)" if was_archived else ""
                             print(f"    Lead '{lead_title}'{archived_tag}: FCD = {contact_date}")
                             stats["updated"] += 1
                         else:
@@ -1021,13 +1023,14 @@ def main():
                     fresh = api_get(f"leads/{lead_id}")
                     if fresh.get("data", {}).get(CONTACT_DATE_KEY):
                         continue
-                    if is_archived:
+                    was_archived = fresh.get("data", {}).get("is_archived", False) if is_archived else False
+                    if was_archived:
                         api_patch(f"leads/{lead_id}", {"is_archived": False})
                     resp = api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: contact_date})
-                    if is_archived:
+                    if was_archived:
                         api_patch(f"leads/{lead_id}", {"is_archived": True})
                     if resp.get("success"):
-                        archived_tag = " (archivado)" if is_archived else ""
+                        archived_tag = " (archivado)" if was_archived else ""
                         print(f"  Lead '{lead_title}'{archived_tag}: FCD = {contact_date} (de org)")
                         stats["updated"] += 1
                     else:
@@ -1071,13 +1074,14 @@ def main():
                     print(f"[{i}/{len(pending)}] '{title}': ya se lleno en paralelo, se omite.")
                     continue
                 is_archived_lead = lead_id in archived_pending_ids
-                if is_archived_lead:
+                was_archived_lead = fresh.get("data", {}).get("is_archived", False) if is_archived_lead else False
+                if was_archived_lead:
                     api_patch(f"leads/{lead_id}", {"is_archived": False})
                 resp = api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: contact_date})
-                if is_archived_lead:
+                if was_archived_lead:
                     api_patch(f"leads/{lead_id}", {"is_archived": True})
                 if resp.get("success"):
-                    archived_tag = " (archivado)" if is_archived_lead else ""
+                    archived_tag = " (archivado)" if was_archived_lead else ""
                     print(f"[{i}/{len(pending)}] '{title}'{archived_tag}: Org First Contact Date = {contact_date}")
                     stats["updated"] += 1
                     if propagate_to_org(org_id, contact_date, org_cache):
