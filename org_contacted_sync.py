@@ -777,9 +777,8 @@ def main():
                     if is_arch:
                         api_patch(f"leads/{lead_id}", {"is_archived": False})
                     api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: None})
-                    if is_arch:
-                        api_patch(f"leads/{lead_id}", {"is_archived": True})
-                    arch_tag = " (archivado)" if is_arch else ""
+                    # No re-archivar: se deja activo, lead_sal_archive se encarga si corresponde
+                    arch_tag = " (desarchivado)" if is_arch else ""
                     print(f"  FCD limpiado en lead '{lead_title}'{arch_tag} ({lead_id}): owner cambió")
                 except Exception as e:
                     print(f"  ERROR limpiando FCD de lead {lead_id}: {e}")
@@ -975,17 +974,13 @@ def main():
                         if fresh.get("data", {}).get(CONTACT_DATE_KEY):
                             print(f"    Lead '{lead_title}': ya tiene FCD, omitido")
                             continue
-                        # Verificar estado real desde la API fresca (evita re-archivar leads activos)
+                        # Desarchivar si es necesario para poder patchear, pero NO re-archivar
                         was_archived = fresh.get("data", {}).get("is_archived", False) if is_archived else False
-                        if is_archived and not was_archived:
-                            print(f"    ADVERTENCIA: '{lead_title}' estaba en archived_pending pero is_archived=False en API — omitiendo re-archive")
                         if was_archived:
                             api_patch(f"leads/{lead_id}", {"is_archived": False})
                         resp = api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: contact_date})
-                        if was_archived:
-                            api_patch(f"leads/{lead_id}", {"is_archived": True})
                         if resp.get("success"):
-                            archived_tag = " (archivado)" if was_archived else ""
+                            archived_tag = " (desarchivado)" if was_archived else ""
                             print(f"    Lead '{lead_title}'{archived_tag}: FCD = {contact_date}")
                             stats["updated"] += 1
                         else:
@@ -1027,15 +1022,11 @@ def main():
                     if fresh.get("data", {}).get(CONTACT_DATE_KEY):
                         continue
                     was_archived = fresh.get("data", {}).get("is_archived", False) if is_archived else False
-                    if is_archived and not was_archived:
-                        print(f"  ADVERTENCIA: '{lead_title}' estaba en archived_pending pero is_archived=False en API — omitiendo re-archive")
                     if was_archived:
                         api_patch(f"leads/{lead_id}", {"is_archived": False})
                     resp = api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: contact_date})
-                    if was_archived:
-                        api_patch(f"leads/{lead_id}", {"is_archived": True})
                     if resp.get("success"):
-                        archived_tag = " (archivado)" if was_archived else ""
+                        archived_tag = " (desarchivado)" if was_archived else ""
                         print(f"  Lead '{lead_title}'{archived_tag}: FCD = {contact_date} (de org)")
                         stats["updated"] += 1
                     else:
@@ -1080,15 +1071,11 @@ def main():
                     continue
                 is_archived_lead = lead_id in archived_pending_ids
                 was_archived_lead = fresh.get("data", {}).get("is_archived", False) if is_archived_lead else False
-                if is_archived_lead and not was_archived_lead:
-                    print(f"[{i}/{len(pending)}] ADVERTENCIA: '{title}' en archived_pending pero is_archived=False en API — omitiendo re-archive")
                 if was_archived_lead:
                     api_patch(f"leads/{lead_id}", {"is_archived": False})
                 resp = api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: contact_date})
-                if was_archived_lead:
-                    api_patch(f"leads/{lead_id}", {"is_archived": True})
                 if resp.get("success"):
-                    archived_tag = " (archivado)" if was_archived_lead else ""
+                    archived_tag = " (desarchivado)" if was_archived_lead else ""
                     print(f"[{i}/{len(pending)}] '{title}'{archived_tag}: Org First Contact Date = {contact_date}")
                     stats["updated"] += 1
                     if propagate_to_org(org_id, contact_date, org_cache):
