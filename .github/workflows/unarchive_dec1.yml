@@ -1,0 +1,29 @@
+name: Unarchive Dec 1 Leads (one-shot)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install requests
+
+      - name: Desarchivar leads del 2026-12-01
+        env:
+          PIPEDRIVE_API_TOKEN: ${{ secrets.PIPEDRIVE_API_TOKEN }}
+        run: python unarchive_dec1.py
+
+      - name: Subir log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unarchive-dec1-log
+          path: unarchive_dec1_log.json
+          if-no-files-found: ignore
