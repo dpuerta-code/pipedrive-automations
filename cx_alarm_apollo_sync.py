@@ -85,6 +85,14 @@ def apollo_post(endpoint, json_body):
     return r.json()
 
 
+def apollo_get(endpoint, params=None):
+    rate_limit()
+    headers = {"x-api-key": APOLLO_API_KEY}
+    r = requests.get(f"{APOLLO_BASE}/{endpoint}", params=params, headers=headers, timeout=30)
+    r.raise_for_status()
+    return r.json()
+
+
 _mcp_session_id = None
 _mcp_request_id = 0
 
@@ -277,7 +285,24 @@ def derive_first_name(email):
     return local_part.capitalize() if local_part else "N/D"
 
 
+def find_existing_contact_id(email):
+    """Chequeo de solo lectura antes de crear/actualizar. Si el email ya es un
+    contacto real en Apollo (ej. alguien de Slang detectado en la data de
+    alumnos, o cualquier otro ya sincronizado desde el CRM), NO queremos
+    pisarle el nombre/organizacion reales -- eso ya paso 3 veces en pruebas
+    manuales (ver incidentes de nov 2026 con d.puerta/a.puerta/m.mendoza)."""
+    resp = apollo_get("contacts/search", params={"q_keywords": email, "per_page": 1})
+    for c in resp.get("contacts") or []:
+        if (c.get("email") or "").lower() == email.lower():
+            return c.get("id")
+    return None
+
+
 def find_or_create_apollo_contact(email, first_name, org_name, severidad):
+    existing_id = find_existing_contact_id(email)
+    if existing_id:
+        return existing_id
+
     body = {
         "first_name": first_name,
         "last_name": "N/D",
