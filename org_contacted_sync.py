@@ -29,7 +29,7 @@ import json
 import os
 import requests
 import time
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 
 API_TOKEN = os.environ["PIPEDRIVE_API_TOKEN"]
 BASE_URL = "https://slang.pipedrive.com/api/v1"
@@ -52,9 +52,10 @@ ORG_COUNT_FIRST_CONTACT_KEY = "e117d76508f5bdc87d55c35f3c30dacd10c6f7d9"  # Coun
 ORG_COUNT_ZERO_OPTION = 1412  # "0"
 ORG_COUNT_ONE_OPTION = 1413   # "1"
 
-WINDOW_DAYS = 60       # +/- dias alrededor del Prospection Date que cuentan como "contacto valido"
+WINDOW_DAYS = 60        # +/- dias alrededor del Prospection Date que cuentan como "contacto valido"
 LOOKBACK_DAYS = 3       # cuantos dias hacia atras de actividad/prospeccion se revisan en cada corrida
 DEAL_LOOKBACK_DAYS = 2  # deals creados hace mas de N dias se ignoran en el Paso 3
+ARCHIVED_LOOKBACK_DAYS = int(os.environ.get("ARCHIVED_LOOKBACK_DAYS", "30"))  # leads archivados en los ultimos N dias tambien se procesan en Paso 2
 MAX_ACT_PAGES = 15      # tope de paginas al buscar actividades historicas de una org
 
 # BACKFILL_MODE: cuando es true, Paso 2 busca en todo el historial de la org
@@ -71,10 +72,8 @@ CONTACT_ACTIVITY_TYPES = [
     "aircall_missed_call_withou",
     "aircall_inbound_whatsapp_m",
     "aircall_outbound_whatsapp_",
+    "call_manual_colombia",
 ]
-
-# Tipo condicional: solo cuenta si la actividad tiene nota Y la org es de Colombia
-CALL_MANUAL_COLOMBIA = "call_manual_colombia"
 
 _org_country_cache = {}
 
@@ -224,6 +223,51 @@ def get_active_leads():
     return [l for l in leads if l.get(PROSPECTION_DATE_KEY) and l.get("organization_id")]
 
 
+def get_recently_archived_leads():
+    """Leads archivados en los últimos ARCHIVED_LOOKBACK_DAYS días con Prospection Date y sin Org First Contact Date."""
+    cutoff = (datetime.now(timezone.utc).date() - timedelta(days=ARCHIVED_LOOKBACK_DAYS)).isoformat()
+    leads = []
+    start = 0
+    while True:
+        resp = api_get("leads", {"archived_status": "archived", "limit": 500, "start": start})
+        data = resp.get("data") or []
+        leads.extend(data)
+        pagination = resp.get("additional_data", {}).get("pagination", {})
+        if pagination.get("more_items_in_collection"):
+            start = pagination["next_start"]
+        else:
+            break
+    return [
+        l for l in leads
+        if l.get(PROSPECTION_DATE_KEY)
+        and l.get("organization_id")
+        and (l.get("update_time") or "")[:10] >= cutoff
+        and l.get("is_archived") is not False  # excluir activos si el filtro archived_status falla
+    ]
+
+
+def get_recently_archived_all():
+    """Leads archivados en los últimos ARCHIVED_LOOKBACK_DAYS días (con o sin FCD).
+    Usado en backfill para detectar cambios de owner."""
+    cutoff = (datetime.now(timezone.utc).date() - timedelta(days=ARCHIVED_LOOKBACK_DAYS)).isoformat()
+    leads = []
+    start = 0
+    while True:
+        resp = api_get("leads", {"archived_status": "archived", "limit": 500, "start": start})
+        data = resp.get("data") or []
+        leads.extend(data)
+        pagination = resp.get("additional_data", {}).get("pagination", {})
+        if pagination.get("more_items_in_collection"):
+            start = pagination["next_start"]
+        else:
+            break
+    return [
+        l for l in leads
+        if l.get("organization_id")
+        and (l.get("update_time") or "")[:10] >= cutoff
+    ]
+
+
 def get_active_deals():
     """Deals abiertos con org vinculada."""
     deals = []
@@ -266,9 +310,10 @@ def get_org_id_from_activity(activity, person_cache):
 
 
 def fetch_recent_activity_dates_by_org(person_cache):
-    """org_id -> lista de fechas (str YYYY-MM-DD) de contacto reciente."""
+    """org_id -> lista de (date_str, user_id) de contacto reciente.
+    Trae user_id=0 (todos) para luego filtrar por owner de cada lead."""
     start_date = (date.today() - timedelta(days=LOOKBACK_DAYS)).isoformat()
-    end_date = date.today().isoformat()
+    end_date = (date.today() + timedelta(days=1)).isoformat()  # +1 para incluir actividades de hoy (end_date es exclusivo en Pipedrive)
     by_org = {}
     for t in CONTACT_ACTIVITY_TYPES:
         start = 0
@@ -283,43 +328,86 @@ def fetch_recent_activity_dates_by_org(person_cache):
                 if not org_id:
                     continue
                 d = a.get("marked_as_done_time") or a.get("add_time")
+                uid = a.get("user_id")
                 if d:
-                    by_org.setdefault(org_id, []).append(d[:10])
+                    by_org.setdefault(org_id, []).append((d[:10], uid))
             pagination = resp.get("additional_data", {}).get("pagination", {})
             if pagination.get("more_items_in_collection"):
                 start = pagination["next_start"]
             else:
                 break
 
-    # Tipo condicional: call_manual_colombia — solo si tiene nota Y org es de Colombia
+    return by_org
+
+
+def get_orgs_needing_contact_date():
+    """Orgs con Last Prospection Date en los últimos ARCHIVED_LOOKBACK_DAYS días
+    donde no existe un FCD seteado DESPUÉS de la Last Prospection Date.
+    Si el FCD es anterior a la Last Prosp Date (posiblemente de un ciclo o BDR anterior),
+    se incluye para re-evaluar."""
+    cutoff = (date.today() - timedelta(days=ARCHIVED_LOOKBACK_DAYS)).isoformat()
+    orgs = []
     start = 0
     while True:
-        resp = api_get("activities", {
-            "type": CALL_MANUAL_COLOMBIA, "user_id": 0, "limit": 500, "start": start,
-            "start_date": start_date, "end_date": end_date,
-        })
+        resp = api_get("organizations", {"limit": 500, "start": start})
         data = resp.get("data") or []
-        for a in data:
-            if not a.get("note"):
+        if not data:
+            break
+        for org in data:
+            last_prosp = (org.get(ORG_LAST_PROSPECTION_KEY) or "")[:10]
+            if not last_prosp or last_prosp < cutoff:
                 continue
-            org_id = get_org_id_from_activity(a, person_cache)
-            if not org_id or not is_colombia_org(org_id):
-                continue
-            d = a.get("marked_as_done_time") or a.get("add_time")
-            if d:
-                by_org.setdefault(org_id, []).append(d[:10])
+            first_contact = (org.get(ORG_FIRST_CONTACT_KEY) or "")[:10]
+            if first_contact and first_contact >= last_prosp:
+                continue  # FCD seteado después (o en) la última prospección → válido por ahora
+            # Sin FCD, o FCD anterior a la Last Prosp Date → incluir para backfill
+            orgs.append(org)
         pagination = resp.get("additional_data", {}).get("pagination", {})
         if pagination.get("more_items_in_collection"):
             start = pagination["next_start"]
         else:
             break
+    return orgs
 
+
+def fetch_activities_window_by_org(start_date, end_date, person_cache):
+    """org_id -> lista de (date_str, user_id) de actividades en la ventana dada.
+    Trae user_id=0 (todos) para luego filtrar por owner de cada lead."""
+    by_org = {}
+    for t in CONTACT_ACTIVITY_TYPES:
+        offset = 0
+        while True:
+            resp = api_get("activities", {
+                "type": t, "user_id": 0, "done": 1, "limit": 500, "start": offset,
+                "start_date": start_date, "end_date": end_date,
+            })
+            data = resp.get("data") or []
+            for a in data:
+                org_id = get_org_id_from_activity(a, person_cache)
+                if not org_id:
+                    continue
+                d = a.get("marked_as_done_time") or a.get("due_date") or a.get("add_time")
+                uid = a.get("user_id")
+                if d:
+                    by_org.setdefault(org_id, []).append((d[:10], uid))
+            pagination = resp.get("additional_data", {}).get("pagination", {})
+            if pagination.get("more_items_in_collection"):
+                offset = pagination["next_start"]
+            else:
+                break
     return by_org
 
 
 def find_qualifying_contact_date(lead, org_activity_dates, person_cache):
     prosp = to_date(lead[PROSPECTION_DATE_KEY])
-    candidates = list(org_activity_dates.get(lead["organization_id"], []))
+    lead_owner = extract_id(lead.get("owner_id"))
+    entries = list(org_activity_dates.get(lead["organization_id"], []))
+
+    # Solo actividades del BDR actual (owner del lead)
+    if lead_owner is not None:
+        candidates = [d for d, uid in entries if uid == lead_owner]
+    else:
+        candidates = [d for d, uid in entries]
 
     person_id = lead.get("person_id")
     if person_id:
@@ -337,34 +425,55 @@ def find_qualifying_contact_date(lead, org_activity_dates, person_cache):
     return min(qualifying) if qualifying else None
 
 
-def fetch_org_qualifying_contact(org_id, prosp_date, person_id, person_cache):
-    """Busca la actividad de contacto más temprana dentro de ±WINDOW_DAYS del prosp_date,
-    leyendo todo el historial de la org (hasta MAX_ACT_PAGES páginas).
-    Usado en reemplazos atómicos (Paso 1) y en backfill completo (Paso 2 BACKFILL_MODE)."""
-    candidates = []
+def _collect_activity_dates(endpoint, params, candidates, owner_id=None):
+    """Pagina sobre un endpoint de actividades y agrega fechas calificantes a candidates.
+    Si owner_id está dado, solo cuenta actividades de ese usuario."""
     act_start = 0
     page = 0
     try:
         while page < MAX_ACT_PAGES:
-            ar = api_get(f"organizations/{org_id}/activities",
-                         {"done": 1, "limit": 100, "start": act_start})
+            ar = api_get(endpoint, {**params, "done": 1, "limit": 100, "start": act_start})
             page += 1
             for a in (ar.get("data") or []):
                 t = a.get("type")
-                if t in CONTACT_ACTIVITY_TYPES:
-                    d = a.get("due_date") or (a.get("marked_as_done_time") or "")[:10]
-                    if d and len(d) >= 10:
-                        candidates.append(d[:10])
-                elif t == CALL_MANUAL_COLOMBIA and a.get("note") and is_colombia_org(org_id):
-                    d = a.get("due_date") or (a.get("marked_as_done_time") or "")[:10]
-                    if d and len(d) >= 10:
-                        candidates.append(d[:10])
+                if t not in CONTACT_ACTIVITY_TYPES:
+                    continue
+                if owner_id is not None and a.get("user_id") != owner_id:
+                    continue  # actividad de otro BDR, ignorar
+                d = a.get("due_date") or (a.get("marked_as_done_time") or "")[:10]
+                if d and len(d) >= 10:
+                    candidates.append(d[:10])
             pag = ar.get("additional_data", {}).get("pagination", {})
             if not pag.get("more_items_in_collection"):
                 break
             act_start = pag.get("next_start", act_start + 100)
     except Exception:
         pass
+
+
+def fetch_org_qualifying_contact(org_id, prosp_date, person_id, person_cache, lead_id=None, owner_id=None):
+    """Busca la actividad de contacto más temprana dentro de ±WINDOW_DAYS del prosp_date.
+    Si owner_id está dado, solo cuenta actividades de ese usuario (el BDR actual del lead).
+    Consulta tres fuentes: actividades del lead (via lead_id), actividades de la persona,
+    y actividades de la org via endpoint legado.
+    Usado en reemplazos atómicos (Paso 1) y en backfill completo (Paso 2 BACKFILL_MODE)."""
+    candidates = []
+
+    # Fuente 1: actividades del lead filtradas por owner
+    if lead_id:
+        _collect_activity_dates(
+            "activities",
+            {"lead_id": lead_id, "user_id": owner_id if owner_id else 0},
+            candidates,
+            owner_id,
+        )
+
+    # Fuente 2: actividades de la persona (cubre deal-linked y org-linked), filtradas por owner
+    if person_id:
+        _collect_activity_dates(f"persons/{person_id}/activities", {}, candidates, owner_id)
+    else:
+        _collect_activity_dates(f"organizations/{org_id}/activities", {}, candidates, owner_id)
+
     if person_id:
         if person_id not in person_cache:
             try:
@@ -381,15 +490,13 @@ def fetch_org_qualifying_contact(org_id, prosp_date, person_id, person_cache):
 
 def reset_on_owner_change(active_leads, org_cache, owner_cache):
     """Paso 0: detecta leads cuyo owner cambió desde la última corrida.
-    Para cada uno: limpia el CONTACT_DATE_KEY del lead y el FCD de su org,
-    para que Paso 2 los revalúe con el nuevo owner.
-    Solo actúa si el lead ya tenía FCD (leads pendientes no necesitan reset).
+    Limpia CONTACT_DATE_KEY del lead (si lo tenía) y el FCD de la org,
+    siempre que el owner haya cambiado — sin importar el gap de 60 días.
+    Un cambio de owner siempre inicia una nueva sesión de prospección.
     """
     resets = 0
     seen_orgs = set()
     for lead in active_leads:
-        if not lead.get(CONTACT_DATE_KEY):
-            continue  # pendiente → Paso 2 se encarga, no necesita reset
         lead_id = str(lead["id"])
         current_owner = extract_id(lead.get("owner_id"))
         cached_owner = owner_cache.get(lead_id)
@@ -398,17 +505,20 @@ def reset_on_owner_change(active_leads, org_cache, owner_cache):
 
         org_id = lead["organization_id"]
         title = lead.get("title", "?")
-        print(f"  Owner cambió en lead '{title}' ({lead_id}): {cached_owner} → {current_owner}")
+        had_fcd = bool(lead.get(CONTACT_DATE_KEY))
+        print(f"  Owner cambió en lead '{title}' ({lead_id}): {cached_owner} → {current_owner}"
+              + (" (tenía FCD)" if had_fcd else " (sin FCD)"))
 
         if not TEST_MODE:
-            # Limpiar FCD del lead
-            try:
-                api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: None})
-            except Exception as e:
-                print(f"    ERROR limpiando FCD del lead: {e}")
-                continue
+            # Limpiar FCD del lead si lo tenía
+            if had_fcd:
+                try:
+                    api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: None})
+                except Exception as e:
+                    print(f"    ERROR limpiando FCD del lead: {e}")
+                    continue
 
-            # Limpiar FCD de la org (solo una vez por org por corrida)
+            # Limpiar FCD de la org siempre que cambie el owner (aunque gap < 60d)
             if org_id not in seen_orgs:
                 seen_orgs.add(org_id)
                 if org_id not in org_cache:
@@ -428,7 +538,7 @@ def reset_on_owner_change(active_leads, org_cache, owner_cache):
                     except Exception as e:
                         print(f"    ERROR limpiando FCD de org {org_id}: {e}")
         else:
-            print(f"    [TEST] Limpiaría FCD del lead y de org {org_id}")
+            print(f"    [TEST] Limpiaría FCD del lead{' y' if had_fcd else ' (sin FCD) y'} org {org_id}")
 
         resets += 1
 
@@ -466,7 +576,8 @@ def clear_stale_org_contact_dates(recent_leads, org_cache, person_cache):
 
         # Intento de reemplazo atómico: buscar nueva fecha antes de borrar
         new_date = fetch_org_qualifying_contact(
-            org_id, to_date(prosp), lead.get("person_id"), person_cache
+            org_id, to_date(prosp), lead.get("person_id"), person_cache,
+            lead_id=lead.get("id"), owner_id=extract_id(lead.get("owner_id")),
         )
         try:
             if new_date:
@@ -593,56 +704,388 @@ def main():
     print(f"Orgs actualizadas por nueva sesión en lead existente: {new_sessions_propagated}\n")
 
     # Paso 2: llenar Org First Contact Date en leads pendientes
-    pending = [l for l in active_leads if not l.get(CONTACT_DATE_KEY)]
-    print(f"Leads activos pendientes de Org First Contact Date: {len(pending)}")
-    if TEST_MODE and pending:
-        pending = pending[:MAX_LEADS_TEST_MODE]
-        print(f"TEST MODE: procesando solo los primeros {len(pending)}.\n")
-
-    if BACKFILL_MODE:
-        print(f"BACKFILL_MODE: buscando en historial completo de cada org pendiente...")
-        org_activity_dates = {}  # no se usa en backfill; cada lead consulta su org directamente
-    else:
-        print(f"Buscando actividad de contacto de los ultimos {LOOKBACK_DAYS} dias...")
-        org_activity_dates = fetch_recent_activity_dates_by_org(person_cache)
-        print(f"Organizaciones con actividad reciente: {len(org_activity_dates)}")
-    print()
+    archived_pending = [l for l in get_recently_archived_leads() if not l.get(CONTACT_DATE_KEY)]
+    archived_pending_ids = {l["id"] for l in archived_pending}
+    pending = [l for l in active_leads if not l.get(CONTACT_DATE_KEY)] + archived_pending
+    print(f"Leads pendientes de Org First Contact Date: {len(pending) - len(archived_pending)} activos + {len(archived_pending)} archivados recientes")
 
     stats = {"updated": 0, "no_match": 0, "error": 0, "propagated_to_org": 0}
 
-    for i, lead in enumerate(pending or [], 1):
-        lead_id = lead["id"]
-        title = lead.get("title", "?")
-        org_id = lead["organization_id"]
-        if BACKFILL_MODE:
-            contact_date = fetch_org_qualifying_contact(
-                org_id, to_date(lead[PROSPECTION_DATE_KEY]), lead.get("person_id"), person_cache
-            )
-        else:
-            contact_date = find_qualifying_contact_date(lead, org_activity_dates, person_cache)
+    if BACKFILL_MODE:
+        # Lógica org-first: arranca de las organizaciones con Last Prospection Date reciente
+        print(f"BACKFILL_MODE: buscando orgs con Last Prospection Date (últimos {ARCHIVED_LOOKBACK_DAYS} días)...")
+        target_orgs = get_orgs_needing_contact_date()
+        target_org_ids = {o["id"] for o in target_orgs}
+        print(f"Orgs con prospección reciente sin FCD vigente: {len(target_orgs)}")
 
-        if not contact_date:
-            stats["no_match"] += 1
-            continue
+        # Detectar leads con FCD de un BDR anterior (owner cambió pero era lead nuevo → no estaba en owner_cache)
+        # Si el lead activo/archivado tiene FCD pero su owner difiere del de los leads archivados recientes
+        # de la misma org, el FCD puede ser del ciclo anterior → hay que resetearlo.
+        print("Verificando FCDs de owner anterior en leads activos y archivados recientes...")
+        recently_archived_all = get_recently_archived_all()
 
-        # re-chequeo justo antes de escribir, por seguridad write-once
-        try:
-            fresh = api_get(f"leads/{lead_id}")
-            if fresh.get("data", {}).get(CONTACT_DATE_KEY):
-                print(f"[{i}/{len(pending)}] '{title}': ya se lleno en paralelo, se omite.")
+        # Mapa org_id -> owners de leads archivados recientes
+        archived_owners_by_org = {}
+        for l in recently_archived_all:
+            oid = l.get("organization_id")
+            if oid:
+                archived_owners_by_org.setdefault(oid, set()).add(extract_id(l.get("owner_id")))
+
+        # Mapa org_id -> owner actual (activo primero, luego archivados pendientes)
+        org_to_owner = {}
+        for l in active_leads:
+            oid = l.get("organization_id")
+            if oid:
+                owner = extract_id(l.get("owner_id"))
+                if owner:
+                    org_to_owner[oid] = owner
+        for l in sorted(archived_pending, key=lambda x: x.get("update_time", ""), reverse=True):
+            oid = l.get("organization_id")
+            if oid and oid not in org_to_owner:
+                owner = extract_id(l.get("owner_id"))
+                if owner:
+                    org_to_owner[oid] = owner
+
+        # Leads activos CON FCD (para limpiar si su FCD es de antes de la Last Prosp Date)
+        active_with_fcd_by_org = {}
+        for l in active_leads:
+            oid = l.get("organization_id")
+            if oid and l.get(CONTACT_DATE_KEY):
+                active_with_fcd_by_org.setdefault(oid, []).append(l)
+
+        stale_fcd_orgs = set()
+        leads_to_check = [(l, False) for l in active_leads if l.get(CONTACT_DATE_KEY)]
+        leads_to_check += [(l, True) for l in recently_archived_all if l.get(CONTACT_DATE_KEY)]
+
+        for lead, is_arch in leads_to_check:
+            org_id = lead.get("organization_id")
+            if not org_id:
                 continue
-            resp = api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: contact_date})
-            if resp.get("success"):
-                print(f"[{i}/{len(pending)}] '{title}': Org First Contact Date = {contact_date}")
-                stats["updated"] += 1
+            active_owner = extract_id(lead.get("owner_id"))
+            archived_owners = archived_owners_by_org.get(org_id, set())
+            if not archived_owners or active_owner in archived_owners:
+                continue  # sin cambio de owner
+            # Owner actual no estaba entre los owners del ciclo archivado → FCD potencialmente stale
+            lead_id = lead["id"]
+            lead_title = lead.get("title", "?")
+            stale_fcd_orgs.add(org_id)
+            if TEST_MODE:
+                arch_tag = " (archivado)" if is_arch else ""
+                print(f"  [TEST] Lead '{lead_title}'{arch_tag}: limpiaría FCD stale (owner {archived_owners} → {active_owner})")
+            else:
+                try:
+                    if is_arch:
+                        api_patch(f"leads/{lead_id}", {"is_archived": False})
+                    api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: None})
+                    # No re-archivar: se deja activo, lead_sal_archive se encarga si corresponde
+                    arch_tag = " (desarchivado)" if is_arch else ""
+                    print(f"  FCD limpiado en lead '{lead_title}'{arch_tag} ({lead_id}): owner cambió")
+                except Exception as e:
+                    print(f"  ERROR limpiando FCD de lead {lead_id}: {e}")
+
+        # Las orgs con FCD stale deben entrar al backfill (limpiar FCD de la org y agregar a target)
+        for org_id in stale_fcd_orgs:
+            if org_id in target_org_ids:
+                continue
+            if org_id not in org_cache:
+                try:
+                    resp_org = api_get(f"organizations/{org_id}")
+                    org_cache[org_id] = resp_org.get("data") or {}
+                except Exception:
+                    continue
+            org = org_cache[org_id]
+            if not org.get(ORG_LAST_PROSPECTION_KEY):
+                continue
+            if TEST_MODE:
+                print(f"  [TEST] Limpiaría FCD de org {org_id} ('{org.get('name')}') y la incluiría en backfill")
+            else:
+                try:
+                    api_put(f"organizations/{org_id}", {
+                        ORG_FIRST_CONTACT_KEY: None,
+                        ORG_COUNT_FIRST_CONTACT_KEY: ORG_COUNT_ZERO_OPTION,
+                    })
+                    org_cache[org_id][ORG_FIRST_CONTACT_KEY] = None
+                    print(f"  FCD de org {org_id} ('{org.get('name')}') limpiado por cambio de owner")
+                except Exception as e:
+                    print(f"  ERROR limpiando FCD de org {org_id}: {e}")
+            target_orgs.append(org)
+            target_org_ids.add(org_id)
+
+        if stale_fcd_orgs:
+            print(f"Orgs con FCD stale (owner cambió): {len(stale_fcd_orgs)}")
+            # Re-fetch para reflejar los FCDs limpiados
+            if not TEST_MODE:
+                active_leads = get_active_leads()
+                archived_pending = [l for l in get_recently_archived_leads() if not l.get(CONTACT_DATE_KEY)]
+                archived_pending_ids = {l["id"] for l in archived_pending}
+                pending = [l for l in active_leads if not l.get(CONTACT_DATE_KEY)] + archived_pending
+                print(f"Leads pendientes (actualizado): {len(pending) - len(archived_pending)} activos + {len(archived_pending)} archivados\n")
+
+        if TEST_MODE and target_orgs:
+            target_orgs = target_orgs[:MAX_LEADS_TEST_MODE]
+            print(f"TEST MODE: procesando solo las primeras {len(target_orgs)} orgs.\n")
+
+        org_backfill = {}  # se llena a continuación; definido aquí para que la segunda pasada lo vea siempre
+        if not target_orgs:
+            print("Nada que procesar en backfill.")
+        else:
+            # Construir mapa org_id -> leads sin FCD (activos + archivados recientes)
+            leads_by_org = {}
+            for l in pending:
+                oid = l.get("organization_id")
+                if oid:
+                    leads_by_org.setdefault(oid, []).append(l)
+
+            # Un solo barrido de actividades para el período completo
+            total_days = ARCHIVED_LOOKBACK_DAYS + WINDOW_DAYS
+            act_start_str = (date.today() - timedelta(days=total_days)).isoformat()
+            act_end_str = (date.today() + timedelta(days=1)).isoformat()  # +1 para incluir actividades de hoy
+            print(f"Buscando actividades ({act_start_str} → {act_end_str}, {total_days} días)...")
+            backfill_dates = fetch_activities_window_by_org(act_start_str, act_end_str, person_cache)
+            print(f"Orgs con actividad en la ventana: {len(backfill_dates)}\n")
+
+            for j, org in enumerate(target_orgs, 1):
+                org_id = org["id"]
+                org_name = org.get("name", str(org_id))
+                last_prosp_str = (org.get(ORG_LAST_PROSPECTION_KEY) or "")[:10]
+                prosp_date = to_date(last_prosp_str)
+                org_cache[org_id] = org  # llenar cache con lo que ya tenemos
+
+                # Owner actual de esta org (para filtrar actividades)
+                lead_owner = org_to_owner.get(org_id)
+                # Fallback: si no hay leads conocidos, usar el owner directo de la org
+                if lead_owner is None:
+                    lead_owner = extract_id(org.get("owner_id"))
+
+                # Si el FCD de la org es de ANTES de la Last Prosp Date → ciclo viejo, limpiar
+                # para que propagate_to_org lo pueda rellenar con las actividades del owner actual
+                existing_org_fcd = (org_cache[org_id].get(ORG_FIRST_CONTACT_KEY) or "")[:10]
+                if existing_org_fcd and existing_org_fcd < last_prosp_str:
+                    if not TEST_MODE:
+                        try:
+                            api_put(f"organizations/{org_id}", {
+                                ORG_FIRST_CONTACT_KEY: None,
+                                ORG_COUNT_FIRST_CONTACT_KEY: ORG_COUNT_ZERO_OPTION,
+                            })
+                            org_cache[org_id][ORG_FIRST_CONTACT_KEY] = None
+                            print(f"[{j}/{len(target_orgs)}] '{org_name}': FCD antiguo ({existing_org_fcd}) limpiado (< Last Prosp {last_prosp_str})")
+                        except Exception as e:
+                            print(f"  ERROR limpiando FCD de org {org_id}: {e}")
+                    else:
+                        org_cache[org_id][ORG_FIRST_CONTACT_KEY] = None
+                        print(f"[{j}/{len(target_orgs)}] '{org_name}': [TEST] limpiaría FCD antiguo ({existing_org_fcd}) (< Last Prosp {last_prosp_str})")
+                    # También limpiar leads activos con FCD anterior a la Last Prosp Date
+                    for lead in active_with_fcd_by_org.get(org_id, []):
+                        lead_fcd = (lead.get(CONTACT_DATE_KEY) or "")[:10]
+                        if not lead_fcd or lead_fcd >= last_prosp_str:
+                            continue
+                        lead_id_cl = lead["id"]
+                        lead_title_cl = lead.get("title", "?")
+                        if not TEST_MODE:
+                            try:
+                                resp_cl = api_patch(f"leads/{lead_id_cl}", {CONTACT_DATE_KEY: None})
+                                if resp_cl.get("success"):
+                                    print(f"    Lead activo '{lead_title_cl}': FCD antiguo ({lead_fcd}) limpiado")
+                                    lead_copy = dict(lead)
+                                    lead_copy[CONTACT_DATE_KEY] = None
+                                    if lead_id_cl not in {l["id"] for l in leads_by_org.get(org_id, [])}:
+                                        leads_by_org.setdefault(org_id, []).append(lead_copy)
+                            except Exception as e:
+                                print(f"    ERROR limpiando FCD lead {lead_id_cl}: {e}")
+                        else:
+                            print(f"    [TEST] Lead activo '{lead_title_cl}': limpiaría FCD antiguo ({lead_fcd})")
+                            lead_copy = dict(lead)
+                            lead_copy[CONTACT_DATE_KEY] = None
+                            if lead_id_cl not in {l["id"] for l in leads_by_org.get(org_id, [])}:
+                                leads_by_org.setdefault(org_id, []).append(lead_copy)
+
+                # Buscar fecha qualifying filtrada por owner
+                all_entries = backfill_dates.get(org_id, [])
+                if lead_owner is not None:
+                    qualifying = [d for d, uid in all_entries
+                                  if uid == lead_owner and abs((to_date(d) - prosp_date).days) <= WINDOW_DAYS]
+                else:
+                    qualifying = [d for d, uid in all_entries
+                                  if abs((to_date(d) - prosp_date).days) <= WINDOW_DAYS]
+
+                # También revisar last_outgoing_mail_time de las personas de los leads de esta org
+                person_ids_seen = set()
+                for lead in leads_by_org.get(org_id, []):
+                    pid = lead.get("person_id")
+                    if not pid or pid in person_ids_seen:
+                        continue
+                    person_ids_seen.add(pid)
+                    if pid not in person_cache:
+                        try:
+                            pr = api_get(f"persons/{pid}")
+                            person_cache[pid] = pr.get("data") or {}
+                        except Exception:
+                            person_cache[pid] = {}
+                    mail_time = (person_cache[pid].get("last_outgoing_mail_time") or "")[:10]
+                    if mail_time and abs((to_date(mail_time) - prosp_date).days) <= WINDOW_DAYS:
+                        qualifying.append(mail_time)
+
+                # Fallback de email: si no hay leads en leads_by_org, buscar personas de la org
+                if not leads_by_org.get(org_id) and not person_ids_seen:
+                    try:
+                        org_persons = api_get(f"organizations/{org_id}/persons", {"limit": 10})
+                        for p in (org_persons.get("data") or []):
+                            pid = p.get("id")
+                            if not pid or pid in person_ids_seen:
+                                continue
+                            person_ids_seen.add(pid)
+                            if pid not in person_cache:
+                                try:
+                                    pr = api_get(f"persons/{pid}")
+                                    person_cache[pid] = pr.get("data") or {}
+                                except Exception:
+                                    person_cache[pid] = {}
+                            mail_time = (person_cache[pid].get("last_outgoing_mail_time") or "")[:10]
+                            if mail_time and abs((to_date(mail_time) - prosp_date).days) <= WINDOW_DAYS:
+                                qualifying.append(mail_time)
+                    except Exception:
+                        pass
+
+                if not qualifying:
+                    print(f"[{j}/{len(target_orgs)}] '{org_name}' ({org_id}): sin actividad qualifying"
+                          + (f" (owner {lead_owner})" if lead_owner else ""))
+                    stats["no_match"] += 1
+                    continue
+
+                contact_date = min(qualifying)
+                print(f"[{j}/{len(target_orgs)}] '{org_name}' ({org_id}): contact_date = {contact_date}"
+                      + (f" (owner {lead_owner})" if lead_owner else ""))
+
+                # Actualizar FCD de la org
                 if propagate_to_org(org_id, contact_date, org_cache):
                     stats["propagated_to_org"] += 1
-                    print(f"    -> tambien se lleno en la organizacion {org_id}")
+                    print(f"    -> FCD org: {contact_date}")
+
+                # Parchear leads sin FCD de esta org (activos + archivados del ciclo)
+                org_leads = leads_by_org.get(org_id, [])
+                if not org_leads:
+                    continue
+                for lead in org_leads:
+                    lead_id = lead["id"]
+                    lead_title = lead.get("title", "?")
+                    is_archived = lead_id in archived_pending_ids
+                    try:
+                        fresh = api_get(f"leads/{lead_id}")
+                        if fresh.get("data", {}).get(CONTACT_DATE_KEY):
+                            print(f"    Lead '{lead_title}': ya tiene FCD, omitido")
+                            continue
+                        # Desarchivar si es necesario para poder patchear, pero NO re-archivar
+                        was_archived = fresh.get("data", {}).get("is_archived", False) if is_archived else False
+                        if was_archived:
+                            api_patch(f"leads/{lead_id}", {"is_archived": False})
+                        resp = api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: contact_date})
+                        if resp.get("success"):
+                            archived_tag = " (desarchivado)" if was_archived else ""
+                            print(f"    Lead '{lead_title}'{archived_tag}: FCD = {contact_date}")
+                            stats["updated"] += 1
+                        else:
+                            stats["error"] += 1
+                    except Exception as e:
+                        print(f"    ERROR en lead {lead_id}: {e}")
+                        stats["error"] += 1
+
+        # Segunda pasada: leads pendientes cuya org ya tiene FCD vigente
+        # (pueden ser leads de orgs que ya tenían FCD antes del backfill)
+        already_patched_ids = {
+            lead["id"]
+            for data in org_backfill.values()
+            for lead in data.get("leads_pending", [])
+        }
+        remaining_pending = [l for l in pending if l["id"] not in already_patched_ids]
+        leads_to_patch = []
+        for lead in remaining_pending:
+            org_id = lead.get("organization_id")
+            if not org_id:
+                continue
+            org_fcd = (org_cache.get(org_id, {}).get(ORG_FIRST_CONTACT_KEY) or "")[:10]
+            if not org_fcd:
+                continue
+            prosp_str = (lead.get(PROSPECTION_DATE_KEY) or "")[:10]
+            if not prosp_str:
+                continue
+            if abs((to_date(org_fcd) - to_date(prosp_str)).days) <= WINDOW_DAYS:
+                leads_to_patch.append((lead, org_fcd))
+
+        if leads_to_patch:
+            print(f"\nSegunda pasada: {len(leads_to_patch)} leads pendientes con FCD de su org ya seteado...")
+            for lead, contact_date in leads_to_patch:
+                lead_id = lead["id"]
+                lead_title = lead.get("title", "?")
+                is_archived = lead_id in archived_pending_ids
+                try:
+                    fresh = api_get(f"leads/{lead_id}")
+                    if fresh.get("data", {}).get(CONTACT_DATE_KEY):
+                        continue
+                    was_archived = fresh.get("data", {}).get("is_archived", False) if is_archived else False
+                    if was_archived:
+                        api_patch(f"leads/{lead_id}", {"is_archived": False})
+                    resp = api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: contact_date})
+                    if resp.get("success"):
+                        archived_tag = " (desarchivado)" if was_archived else ""
+                        print(f"  Lead '{lead_title}'{archived_tag}: FCD = {contact_date} (de org)")
+                        stats["updated"] += 1
+                    else:
+                        stats["error"] += 1
+                except Exception as e:
+                    print(f"  ERROR en lead {lead_id}: {e}")
+                    stats["error"] += 1
+
+        org_activity_dates = {}  # Paso 3 no aplica en backfill
+
+    else:
+        # Daily sync: actividades de los últimos LOOKBACK_DAYS días
+        if TEST_MODE and pending:
+            pending = pending[:MAX_LEADS_TEST_MODE]
+            print(f"TEST MODE: procesando solo los primeros {len(pending)}.\n")
+
+        print(f"Buscando actividad de contacto de los ultimos {LOOKBACK_DAYS} dias...")
+        org_activity_dates = fetch_recent_activity_dates_by_org(person_cache)
+        print(f"Organizaciones con actividad reciente: {len(org_activity_dates)}")
+        print()
+
+        for i, lead in enumerate(pending or [], 1):
+            lead_id = lead["id"]
+            title = lead.get("title", "?")
+            org_id = lead["organization_id"]
+            if lead_id in archived_pending_ids:
+                contact_date = fetch_org_qualifying_contact(
+                    org_id, to_date(lead[PROSPECTION_DATE_KEY]), lead.get("person_id"), person_cache,
+                    lead_id=lead.get("id"), owner_id=extract_id(lead.get("owner_id")),
+                )
             else:
+                contact_date = find_qualifying_contact_date(lead, org_activity_dates, person_cache)
+
+            if not contact_date:
+                stats["no_match"] += 1
+                continue
+
+            try:
+                fresh = api_get(f"leads/{lead_id}")
+                if fresh.get("data", {}).get(CONTACT_DATE_KEY):
+                    print(f"[{i}/{len(pending)}] '{title}': ya se lleno en paralelo, se omite.")
+                    continue
+                is_archived_lead = lead_id in archived_pending_ids
+                was_archived_lead = fresh.get("data", {}).get("is_archived", False) if is_archived_lead else False
+                if was_archived_lead:
+                    api_patch(f"leads/{lead_id}", {"is_archived": False})
+                resp = api_patch(f"leads/{lead_id}", {CONTACT_DATE_KEY: contact_date})
+                if resp.get("success"):
+                    archived_tag = " (desarchivado)" if was_archived_lead else ""
+                    print(f"[{i}/{len(pending)}] '{title}'{archived_tag}: Org First Contact Date = {contact_date}")
+                    stats["updated"] += 1
+                    if propagate_to_org(org_id, contact_date, org_cache):
+                        stats["propagated_to_org"] += 1
+                        print(f"    -> tambien se lleno en la organizacion {org_id}")
+                else:
+                    stats["error"] += 1
+            except Exception as e:
+                print(f"[{i}/{len(pending)}] ERROR en lead {lead_id}: {e}")
                 stats["error"] += 1
-        except Exception as e:
-            print(f"[{i}/{len(pending)}] ERROR en lead {lead_id}: {e}")
-            stats["error"] += 1
 
     # Paso 3: orgs con deal activo reciente pero sin lead activo y sin First Contact Date
     # Solo se considera el deal más reciente por org, y solo si fue creado hace <= DEAL_LOOKBACK_DAYS días.

@@ -2,7 +2,7 @@ name: Overdue Activity Priority
 
 on:
   schedule:
-    - cron: "0 12 * * *"   # Todos los dias 7am Colombia (UTC-5 -> 12:00 UTC)
+    - cron: "30 9 * * *"   # Todos los dias 4:30am Colombia (UTC-5 -> 09:30 UTC)
   workflow_dispatch:
     inputs:
       test_mode:
