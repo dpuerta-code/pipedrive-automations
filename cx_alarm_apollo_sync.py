@@ -367,9 +367,16 @@ def main():
                 "value_input_option": "RAW",
                 "values": [["TRUE", contact_id]],
             })
-            upsert_cx_alarm_status(email, procesado=1, apollo_contact_id=contact_id)
             sent += 1
             print(f"  OK -> contacto Apollo {contact_id}")
+
+            # Lo de arriba (Apollo + marcar Procesado) ya es lo que de verdad
+            # importa -- si esto de abajo falla (ej. permisos de ClickHouse)
+            # NO debe contar como fallido: ya se inscribio y quedo marcado.
+            try:
+                upsert_cx_alarm_status(email, procesado=1, apollo_contact_id=contact_id)
+            except Exception as e:
+                print(f"  (aviso: no se pudo reflejar el estado en ClickHouse: {e})")
         except Exception as e:
             failed += 1
             print(f"  ERROR: {e}")
